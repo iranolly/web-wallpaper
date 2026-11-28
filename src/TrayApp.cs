@@ -25,6 +25,10 @@ internal sealed class TrayApp : ApplicationContext
     private KeySink? _keySink;
     private System.Windows.Forms.Timer? _keyPump;
     private bool _keyBusy;
+    /// <summary>这一条按键是什么时候开始发的：卡住超过一秒就说明等的那一头不会回来了。</summary>
+    private long _keyBusySince;
+    /// <summary>被吞下的键最多等这么久；超过就把键盘还给系统，而不是默默扔掉。</summary>
+    private const int KeyMaxAgeMs = 1200;
     private bool _caretBusy;
     private System.Windows.Forms.Timer? _caretTimer;
     private int _caretX = int.MinValue, _caretY = int.MinValue;
@@ -81,6 +85,8 @@ internal sealed class TrayApp : ApplicationContext
 
         _proxy = new FocusProxy();
         _proxy.ShiftTogglesIme = _config.ImeShiftToggle;
+        // 「前台被 UWP 窗口占着、抢不回来」时的兜底：注入空点击之前先叫鼠标转发放手
+        _proxy.PrimeInput = () => _input.PassNextClick();
         _proxy.TextTyped += text => EnqueueKey(KeyOp.TextOp(text));
         _proxy.RawKey += (vk, mods) => SendPair(vk, mods);
         _proxy.Released += () =>
@@ -469,17 +475,30 @@ internal sealed class TrayApp : ApplicationContext
         _keys.Enqueue(op);
     }
 
-    /// <summary>一次只发一条，按到达顺序执行；任何一条超时或前台变了就丢掉并交还键盘，不重试。</summary>
+    /// <summary>一次只发一条，按到达顺序执行；前台变了就交还键盘，不重试；过期的键不再默默扔掉。</summary>
     private async void PumpKeys()
     {
-        if (_keyBusy) return;
+        if (_keyBusy)
+        {
+            // 上一条（比如一次跨进程的按键投递）卡住了：等待的那一头很可能永远不回来，
+            // 继续挂在这里会让后面每一个键都变成「吞下后丢掉」
+            if (Environment.TickCount64 - _keyBusySince < KeyMaxAgeMs) return;
+            Log.Write($"[key] 上一条卡了 {Environment.TickCount64 - _keyBusySince}ms，放弃并交还键盘");
+            _keyBusy = false;
+            _keyBusySince = 0;
+            ReleaseTyping();
+            return;
+        }
         if (!_keys.TryDequeue(out var op)) return;
 
-        // 过期的键不能再往网页里写：用户可能已经切到别的程序了
-        if (Environment.TickCount64 - op.Ticks > 300)
+        // 过期的键不能再往网页里写：用户可能已经切到别的程序了。
+        // 但也不能就这么丢掉——丢掉的键对用户来说就是「键盘坏了」，所以直接交还键盘。
+        if (Environment.TickCount64 - op.Ticks > KeyMaxAgeMs)
         {
             Interlocked.Increment(ref _expiredKeys);
             _kbHook.Ack();
+            Log.Write($"[key] 有按键排队 {Environment.TickCount64 - op.Ticks}ms 没发出去，交还键盘");
+            ReleaseTyping();
             return;
         }
 
@@ -493,6 +512,7 @@ internal sealed class TrayApp : ApplicationContext
         }
 
         _keyBusy = true;
+        _keyBusySince = Environment.TickCount64;
         try
         {
             // 组合键之前必须先把还没落字的文字写进去，否则粘贴会跑到文字前面
@@ -538,6 +558,7 @@ internal sealed class TrayApp : ApplicationContext
         finally
         {
             _keyBusy = false;
+            _keyBusySince = 0;
             _kbHook.Ack();
             LogKeyStats();
         }
@@ -631,18 +652,36 @@ internal sealed class TrayApp : ApplicationContext
     }
 
     private long _lastGateLog;
+    private long _fgMismatchSince;
 
-    /// <summary>接管期间核对「前台到底是不是那个隐形窗口」：吞键的唯一许可就该是它。</summary>
+    /// <summary>
+    /// 接管期间核对「前台到底是不是那个隐形窗口」：吞键的唯一许可就该是它。
+    /// 一旦前台已经不是它（语音面板、输入法弹窗、别的程序把前台抢走），
+    /// 我们嘴里说在接管，实际接不到任何键——这时必须主动交还键盘，
+    /// 否则就是用户看到的「键按下去没反应，也回不来」。
+    /// </summary>
     private void LogGate()
     {
         if (_typingWindow != null && _typingWindow.EditMode) return;
-        if (_typingWindow == null) return;
-        long now = Environment.TickCount64;
-        if (now - _lastGateLog < 2000) return;
-        _lastGateLog = now;
+        if (_typingWindow == null) { _fgMismatchSince = 0; return; }
+
         var fg = Native.GetForegroundWindow();
         var proxy = _proxy.Handle;
-        if (fg == proxy && _proxy.Visible) return;   // 正常情况不写，免得日志刷爆
+        if (fg == proxy && _proxy.Visible) { _fgMismatchSince = 0; return; }
+
+        long now = Environment.TickCount64;
+        if (_fgMismatchSince == 0) _fgMismatchSince = now;
+        if (now - _fgMismatchSince > 2500)
+        {
+            long waited = now - _fgMismatchSince;
+            _fgMismatchSince = 0;
+            Log.Write($"[gate] 前台已经 {waited}ms 不是隐形窗口，主动交还键盘（前台={fg} 代理={proxy}）");
+            ReleaseTyping();
+            return;
+        }
+
+        if (now - _lastGateLog < 2000) return;
+        _lastGateLog = now;
         Log.Write($"[gate] 前台={fg} 代理={proxy} 一致={fg == proxy} 可见={_proxy.Visible} " +
                   $"诊断 vk={_kbHook.Diag_vk} mods={_kbHook.Diag_mods} 原因={_kbHook.Diag_why}{_kbHook.TraceText()}");
     }

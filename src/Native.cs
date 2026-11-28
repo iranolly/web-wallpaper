@@ -46,6 +46,8 @@ internal static class Native
     public const int WH_KEYBOARD_LL = 13;
     public const uint LLKHF_EXTENDED = 0x01;
     public const uint LLKHF_INJECTED = 0x10;
+    /// <summary>鼠标钩子里的「这个事件是别的程序注入的」（注意与键盘的 0x10 不是一个值）。</summary>
+    public const uint LLMHF_INJECTED = 0x01;
     public const uint LLKHF_UP = 0x80;
 
     public const int WM_KEYDOWN = 0x0100;
@@ -328,6 +330,21 @@ internal static class Native
     public static void ClickAt(int x, int y)
     {
         SetCursorPos(x, y);
+        var inputs = new[]
+        {
+            new INPUT { type = 0, U = new InputUnion { mi = new MOUSEINPUT { dx = 0, dy = 0, dwFlags = 0x0002 } } },
+            new INPUT { type = 0, U = new InputUnion { mi = new MOUSEINPUT { dx = 0, dy = 0, dwFlags = 0x0004 } } }
+        };
+        SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+    }
+
+    /// <summary>
+    /// 原地按一下左键：光标不动，只产生一次点击事件。
+    /// 用途是「让本进程成为刚产生过输入的那个进程」——系统只在这种情况下
+    /// 才允许后台程序抢前台（前台是「设置」这类 UWP 窗口时唯一的出路）。
+    /// </summary>
+    public static void ClickInPlace()
+    {
         var inputs = new[]
         {
             new INPUT { type = 0, U = new InputUnion { mi = new MOUSEINPUT { dx = 0, dy = 0, dwFlags = 0x0002 } } },

@@ -23,6 +23,8 @@ internal sealed class InputRouter : IDisposable
 
     private bool _leftDown;
     private WallpaperWindow? _dragTarget;
+    /// <summary>上一次转发给网页的客户区坐标：丢事件时要用它补一个「松开」。</summary>
+    private int _lastX, _lastY;
     private WallpaperWindow? _hoverWindow;
     private long _lastHover;
     private WallpaperWindow? _pendingClick;
@@ -36,6 +38,13 @@ internal sealed class InputRouter : IDisposable
     /// 这时再转发一次就会「点一下当两下」，所以整条转发必须停手。
     /// </summary>
     public volatile bool Editing;
+
+    /// <summary>
+    /// 下一次左键点击只放给系统、不转进网页。
+    /// 用在「前台被 UWP 窗口占着、怎么抢都抢不到」时：注入一次空点击换取前台权限，
+    /// 这一下必须让桌面自己去处理，否则它会变成网页上的多余点击。
+    /// </summary>
+    private int _passOneClick;
 
     /// <summary>最近一次点击没转过去的原因（0=正常 1=没有窗口 2=窗口取不到 3=不是桌面 4=压在图标上）</summary>
     public volatile int DiagReason = -1;
@@ -130,6 +139,8 @@ internal sealed class InputRouter : IDisposable
             }
 
             var c = ToClient(drag, pt);
+            _lastX = c.X;
+            _lastY = c.Y;
             if (msg == Native.WM_MOUSEMOVE)
             {
                 _onMove(drag, c.X, c.Y, true);
@@ -184,6 +195,12 @@ internal sealed class InputRouter : IDisposable
         if (msg != Native.WM_LBUTTONDOWN && msg != Native.WM_LBUTTONDBLCLK)
             return Native.CallNextHookEx(_hook, 0, wParam, lParam);
 
+        // 这一下是「为了换回前台而注入的空点击」：交给系统，不要转进网页。
+        // 只认注入事件，否则万一用户在这一瞬间真点了一下，那一下会被白白送给桌面
+        if ((data.flags & Native.LLMHF_INJECTED) != 0 &&
+            Interlocked.CompareExchange(ref _passOneClick, 0, 1) == 1)
+            return Native.CallNextHookEx(_hook, 0, wParam, lParam);
+
         var target = ResolveTarget(pt, true);
         if (target == null)
         {
@@ -192,6 +209,8 @@ internal sealed class InputRouter : IDisposable
         }
 
         var cp = ToClient(target, pt);
+        _lastX = cp.X;
+        _lastY = cp.Y;
         _onDown(target, cp.X, cp.Y);
         _leftDown = true;
         _dragTarget = target;
@@ -200,6 +219,9 @@ internal sealed class InputRouter : IDisposable
         _pendingY = cp.Y;
         return (IntPtr)1;
     }
+
+    /// <summary>下一次左键点击只放给系统（配合「注入空点击换前台」使用）。</summary>
+    public void PassNextClick() => Interlocked.Exchange(ref _passOneClick, 1);
 
     /// <summary>转发之后调用（UI 线程）：判断是不是点到了输入框。</summary>
     public void NotifyClickFinished()
@@ -220,9 +242,20 @@ internal sealed class InputRouter : IDisposable
 
     private void ResetDrag()
     {
+        var drag = _dragTarget;
+        bool wasPressed = _leftDown;
         _leftDown = false;
         _dragTarget = null;
         _pendingClick = null;
+
+        // 已经发过「按下」却没等到「松开」（进了编辑态、目标窗口没了、切了屏）：
+        // 必须补一个松开。少这一个，网页会一直以为自己被按着，
+        // 之后点哪里都像点了没反应（拖选状态卡死）。
+        if (wasPressed && drag != null && !drag.IsDisposed)
+        {
+            _onUp(drag, _lastX, _lastY);
+            DiagInfo = "补发松开";
+        }
     }
 
     private WallpaperWindow? ResolveTarget(Point screenPoint, bool checkIcons)

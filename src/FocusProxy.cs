@@ -29,11 +29,44 @@ internal sealed class FocusProxy : Form
     /// </summary>
     private sealed class ShadowBox : TextBox
     {
+        /// <summary>多久没收到新的组字消息就不再认为「还在组字」。输入法被打断时不会补发结束通知，只能靠它兜底。</summary>
+        private const long CompositionStaleMs = 10_000;
+
         public event Action<string>? CompositionChanged;
         public event Action<string>? CompositionCommitted;
         public event Action<int, int>? EditKey;
-        /// <summary>组字中：这时退格/方向键是给输入法用的，不能抢。</summary>
+
+        /// <summary>最近一次收到组字消息的时刻（TickCount64）。</summary>
+        private long _lastCompositionTicks;
+
+        /// <summary>
+        /// 组字中：这时退格/方向键是给输入法用的，不能抢。
+        /// 只记原始状态，外面一律问 <see cref="IsComposing"/>：光看这个字段会踩
+        /// 「输入法被打断、结束通知没来、退格从此永远送不进网页」的坑。
+        /// </summary>
         public bool Composing;
+
+        /// <summary>
+        /// 输入法是不是真的还在组字：既要标志还在，也要最近十秒内还有新的组字消息。
+        /// 我们自己把焦点挪走（FinishComposition）、语音输入打断组字、输入法被前台切换停掉时，
+        /// 结束通知都不会送到这个文本框，标志会一直停在「组字中」，
+        /// 于是退格、删除、方向键被永久吞掉——而打字照常能用，看起来就像「键全死了」。
+        /// </summary>
+        public bool IsComposing =>
+            Composing && Environment.TickCount64 - _lastCompositionTicks < CompositionStaleMs;
+
+        /// <summary>立刻作废组字状态（新一轮接管、失焦、主动结束组字时调用）。</summary>
+        public void ResetComposition()
+        {
+            Composing = false;
+            _lastCompositionTicks = 0;
+        }
+
+        private void MarkComposing()
+        {
+            Composing = true;
+            _lastCompositionTicks = Environment.TickCount64;
+        }
 
         protected override CreateParams CreateParams
         {
@@ -59,11 +92,12 @@ internal sealed class FocusProxy : Form
 
             if (m.Msg == Native.WM_IME_STARTCOMPOSITION)
             {
-                Composing = true;
+                MarkComposing();
                 CompositionChanged?.Invoke("");
             }
             else if (m.Msg == Native.WM_IME_COMPOSITION)
             {
+                MarkComposing();
                 var imc = Native.ImmGetContext(Handle);
                 if (imc != IntPtr.Zero)
                 {
@@ -80,7 +114,12 @@ internal sealed class FocusProxy : Form
             else if (m.Msg == Native.WM_IME_ENDCOMPOSITION)
             {
                 Composing = false;
+                _lastCompositionTicks = 0;
                 CompositionChanged?.Invoke("");
+            }
+            else if (m.Msg == 0x0008)   // WM_KILLFOCUS：焦点走了，组字必然已经结束
+            {
+                ResetComposition();
             }
         }
 
@@ -189,8 +228,14 @@ internal sealed class FocusProxy : Form
             _shiftOtherKey = false;
             _lastTypedTicks = 0;
             _pending.Clear();
+            // 新一轮接管：上一轮残留的组字状态不能带进来，否则退格/方向键从第一个键就是死的
+            _shadow.ResetComposition();
+            _composing = false;
             Show();
-            ForceForeground();
+
+            // 点击频繁的时候已经很可能是前台了，重复抢一次要挂到别人的输入队列上，
+            // 一旦对方忙（输入法、语音面板）就会把整个界面线程卡住，点击也跟着变木
+            if (Native.GetForegroundWindow() != Handle) ForceForeground();
 
             // 把键盘焦点交给影子文本框：输入法认它，才拿得到光标位置
             _muteShadow = true;
@@ -272,7 +317,7 @@ internal sealed class FocusProxy : Form
 
         // 退格、删除、方向键、Home/End：这些是编辑动作，得交给网页去改文本。
         // 不转发的话，影子框自己把它们吃掉了，网页里的字删不掉也动不了。
-        if (!_shadow.Composing &&
+        if (!_shadow.IsComposing &&
             (vk == 0x08 || vk == 0x2E || (vk >= 0x23 && vk <= 0x28)))
         {
             e.Handled = true;
@@ -358,7 +403,12 @@ internal sealed class FocusProxy : Form
     /// </summary>
     public void FinishComposition(bool cancel = true)
     {
-        if (!_composing) return;
+        bool composing = _composing || (_shadow.IsHandleCreated && _shadow.Composing);
+
+        // 先把本地这笔状态清掉：下面把焦点拿走之后，输入法不会再回一条「组字结束」，
+        // 不清就会永久停在组字中，退格/方向键从此送不进网页
+        _shadow.ResetComposition();
+        if (!composing) return;
 
 
         var box = _shadow.IsHandleCreated ? _shadow.Handle : Handle;
@@ -379,6 +429,7 @@ internal sealed class FocusProxy : Form
         // 把焦点从影子框拿走，它就会立刻收掉组字和候选框，光标才能安全挪走。
         Native.SetFocus(Handle);
         _composing = false;
+        _shadow.ResetComposition();
     }
 
     /// <summary>把隐形窗口挪到新位置（输入框的真实位置），候选框会跟着过来。</summary>
@@ -410,6 +461,9 @@ internal sealed class FocusProxy : Form
         Flush();
         _shiftDown = false;
         _shiftOtherKey = false;
+        // 结束接管前把组字状态清干净：下一轮不能背着「还在组字」开始
+        _shadow.ResetComposition();
+        _composing = false;
         if (Visible) Log.Write("键盘接管结束");
         Location = new Point(-32000, -32000);
         GiveBackFocus();
@@ -436,6 +490,12 @@ internal sealed class FocusProxy : Form
         catch { }
     }
 
+    /// <summary>
+    /// 注入空点击换前台之前，先请鼠标转发放手：这一下点击不能让网页也收一份。
+    /// 由 TrayApp 接上 InputRouter.PassNextClick。
+    /// </summary>
+    public Action? PrimeInput;
+
     private void ForceForeground()
     {
         try
@@ -443,21 +503,46 @@ internal sealed class FocusProxy : Form
             var foreground = Native.GetForegroundWindow();
             if (foreground == Handle) return;
 
-            uint foregroundThread = Native.GetWindowThreadProcessId(foreground, out _);
-            uint ourThread = Native.GetCurrentThreadId();
-            bool attached = foregroundThread != 0 && foregroundThread != ourThread &&
-                            Native.AttachThreadInput(ourThread, foregroundThread, true);
-            bool ok = Native.SetForegroundWindow(Handle);
-            Native.SetFocus(Handle);
-            if (attached) Native.AttachThreadInput(ourThread, foregroundThread, false);
-            // 抢前台可能被系统拒绝（另一个程序刚拿到前台）。拒绝时键盘其实还在别人那里，
-            // 记一条日志，免得只看到「点了没反应」却查不出原因。
-            if (!ok) Log.Write("[input] 抢前台被拒，键盘可能仍在原程序");
+            if (TryTakeForeground(foreground)) return;
+
+            // 前台是「设置」这类 UWP 窗口时，它跑在 AppContainer 里，
+            // 挂线程（AttachThreadInput）会被系统直接拒绝，SetForegroundWindow 一律失败，
+            // 改前台锁定超时也没用。系统只剩一条路：
+            // 「本进程刚产生过输入」的程序才允许抢前台——
+            // 所以注入一次原地点击（光标不动），再抢一次。
+            PrimeInput?.Invoke();
+            Native.ClickInPlace();
+            Thread.Sleep(70);
+
+            if (TryTakeForeground(Native.GetForegroundWindow()))
+            {
+                Log.Write("[input] 前台被别的程序占着，用一次空点击换了回来");
+                return;
+            }
+
+            // 仍然抢不到：键盘其实还在别人那里，记日志，免得只看到「点了没反应」却查不出原因。
+            Log.Write("[input] 抢前台被拒，键盘可能仍在原程序");
         }
         catch (Exception ex)
         {
             Log.Write("键盘接管失败：" + ex.Message);
         }
+    }
+
+    /// <summary>挂到当前前台线程上再抢，最后以「前台真的变成我们」为准。</summary>
+    private bool TryTakeForeground(IntPtr foreground)
+    {
+        if (foreground == Handle) return true;
+
+        uint foregroundThread = Native.GetWindowThreadProcessId(foreground, out _);
+        uint ourThread = Native.GetCurrentThreadId();
+        bool attached = foregroundThread != 0 && foregroundThread != ourThread &&
+                        Native.AttachThreadInput(ourThread, foregroundThread, true);
+        bool ok = Native.SetForegroundWindow(Handle);
+        if (ok) Native.SetFocus(Handle);
+        if (attached) Native.AttachThreadInput(ourThread, foregroundThread, false);
+
+        return ok && Native.GetForegroundWindow() == Handle;
     }
 
     private long _lastKeyLog;
