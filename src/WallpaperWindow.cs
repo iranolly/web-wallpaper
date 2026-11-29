@@ -105,7 +105,20 @@ internal sealed class WallpaperWindow : IDisposable
 
         if (Math.Abs(_zoom - 1.0) > 0.001) View.ZoomFactor = _zoom;
 
-        // 拦截浏览器发起的系统拖放（否则按住左键拖动会让 Windows 的拖放循环接管鼠标，指针像被钉住）
+        // 系统拖放在桌面层无法完成。只开拦截不够：一旦 Chromium 开始拖放，
+        // 这个网页会一直收不到普通点击，松开鼠标或刷新也不会解开。
+        // 在每个文档（含子框架）中先取消 HTML 拖放，不影响普通点击、滚动或指针拖动。
+        try
+        {
+            await core.AddScriptToExecuteOnDocumentCreatedAsync("""
+                window.addEventListener('dragstart', event => event.preventDefault(), true);
+                """);
+        }
+        catch (Exception ex)
+        {
+            Log.Write("安装拖放防卡死保护失败：" + ex.Message);
+        }
+
         try
         {
             await core.CallDevToolsProtocolMethodAsync("Input.setInterceptDrags", "{\"enabled\":true}");

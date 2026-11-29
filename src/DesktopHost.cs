@@ -125,21 +125,14 @@ internal static class DesktopHost
             Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW | Native.SWP_NOCOPYBITS);
     }
 
-    public static bool IsDesktopWindow(IntPtr hwnd)    {
+    public static bool IsDesktopWindow(IntPtr hwnd)
+    {
         if (hwnd == IntPtr.Zero) return false;
-        var cls = Native.ClassName(hwnd);
-        if (cls is "SysListView32" or "SHELLDLL_DefView" or "Progman" or "WorkerW") return true;
 
-        // 桌面层的根是不是 Progman / WorkerW
-        var root = hwnd;
-        for (int i = 0; i < 8; i++)
-        {
-            var parent = Native.GetParent(root);
-            if (parent == IntPtr.Zero) break;
-            root = parent;
-        }
-        var rootClass = Native.ClassName(root);
-        return rootClass is "Progman" or "WorkerW";
+        // 只沿实际父窗口向上找，不沿所有者走。资源管理器的独立弹窗可以由桌面拥有，
+        // 但它的按钮不是桌面的一部分，不能转发给网页。
+        var root = Native.GetAncestor(hwnd, Native.GA_ROOT);
+        return Native.ClassName(root) is "Progman" or "WorkerW";
     }
 
     /// <summary>桌面图标层（SysListView32）上是否有图标；用于决定点击要不要转给网页。</summary>
