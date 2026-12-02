@@ -13,6 +13,7 @@ internal sealed class TrayApp : ApplicationContext
     private CoreWebView2Environment? _environment;
     private readonly List<WallpaperWindow> _windows = new();
     private readonly NotifyIcon _tray;
+    private readonly Icon _trayIcon;
     private readonly ToolStripMenuItem _autostartItem;
     private readonly InputRouter _input;
     private readonly FocusProxy _proxy;
@@ -60,9 +61,10 @@ internal sealed class TrayApp : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(new ToolStripMenuItem("退出（恢复原壁纸）", null, (_, _) => Shutdown()));
 
+        _trayIcon = AppIcon.Load(SystemInformation.SmallIconSize.Width);
         _tray = new NotifyIcon
         {
-            Icon = SystemIcons.Information,
+            Icon = _trayIcon,
             Text = "网页壁纸",
             Visible = true,
             ContextMenuStrip = menu
@@ -937,6 +939,7 @@ internal sealed class TrayApp : ApplicationContext
 
         _tray.Visible = false;
         _tray.Dispose();
+        _trayIcon.Dispose();
         ExitThread();
     }
 }
