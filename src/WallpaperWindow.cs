@@ -90,6 +90,22 @@ internal sealed class WallpaperWindow : IDisposable
         core.Settings.IsGeneralAutofillEnabled = false;
 
         core.NavigationCompleted += OnNavigationCompleted;
+
+        // 站外链接交给系统默认浏览器：桌面这一层没有后退按钮，页面一被换掉就只能按 F5 才能回去
+        core.NewWindowRequested += (_, e) =>
+        {
+            e.Handled = true;   // 不要网页用自己的小窗口打开，壁纸层里那个窗口是看不见的
+            OpenExternal(e.Uri);
+        };
+
+        core.NavigationStarting += (_, e) =>
+        {
+            if (IsSameSite(e.Uri)) return;   // 同一站内照旧在桌面上翻页
+
+            e.Cancel = true;                 // 壁纸留在原页，不跟着跑走
+            _navCanceled = true;             // 这次「载入失败」是我们自己造成的，不要弹等待页
+            OpenExternal(e.Uri);
+        };
         core.WebMessageReceived += (_, e) =>
         {
             string? msg = null;
@@ -155,6 +171,73 @@ internal sealed class WallpaperWindow : IDisposable
         Log.Write($"屏幕 {Screen.DeviceName} 载入 {_url}");
     }
 
+    private Uri? _homeUri;
+    private bool _homeParsed;
+    private bool _navCanceled;
+
+    /// <summary>配置里的首页地址，用来判断一次跳转算不算“还在这一站”。</summary>
+    private Uri? HomeUri()
+    {
+        if (!_homeParsed)
+        {
+            _homeParsed = true;
+            if (Uri.TryCreate(_url, UriKind.Absolute, out var uri)) _homeUri = uri;
+        }
+        return _homeUri;
+    }
+
+    /// <summary>
+    /// 这次跳转是否还在壁纸这一站里。本机页面（file://）之间随便跳；
+    /// 网页按“主机 + 端口”比，localhost 和 127.0.0.1 当同一个；
+    /// about:blank 这类不是网页的地址（等待页靠它）一概不插手。
+    /// </summary>
+    private bool IsSameSite(string? target)
+    {
+        if (string.IsNullOrWhiteSpace(target)) return true;
+        if (!Uri.TryCreate(target, UriKind.Absolute, out var to)) return true;
+        if (to.Scheme is not ("http" or "https" or "file")) return true;
+
+        var home = HomeUri();
+        if (home == null) return true;
+
+        if (to.Scheme == Uri.UriSchemeFile || home.Scheme == Uri.UriSchemeFile)
+            return string.Equals(to.Scheme, home.Scheme, StringComparison.OrdinalIgnoreCase);
+
+        return string.Equals(SiteKey(to), SiteKey(home), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string SiteKey(Uri uri)
+    {
+        var host = uri.Host;
+        if (host is "localhost" or "127.0.0.1" or "::1" or "[::1]") host = "localhost";
+        return host + ":" + uri.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>用系统默认浏览器打开一个地址（只放行网页地址，别的一概不碰）。</summary>
+    private void OpenExternal(string? uri)
+    {
+        if (string.IsNullOrWhiteSpace(uri)) return;
+        if (!Uri.TryCreate(uri, UriKind.Absolute, out var target)) return;
+        if (target.Scheme is not ("http" or "https" or "file"))
+        {
+            Log.Write($"不打开非网页地址：{uri}");
+            return;
+        }
+
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(target.AbsoluteUri)
+            {
+                UseShellExecute = true
+            });
+            Log.Write($"站外链接改由默认浏览器打开 {Screen.DeviceName} {uri}");
+        }
+        catch (Exception ex)
+        {
+            Log.Write($"打开浏览器失败 {uri}：{ex.Message}");
+        }
+    }
+
     private void NavigateHome()
     {
         if (_disposed || View.CoreWebView2 == null) return;
@@ -173,6 +256,12 @@ internal sealed class WallpaperWindow : IDisposable
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
         if (_disposed) return;
+        if (_navCanceled)
+        {
+            // 跳去了站外，我们主动拦下的：页面根本没变，别当成载入失败去弹等待页
+            _navCanceled = false;
+            return;
+        }
         _chrome = IntPtr.Zero;
         _frameWorlds.Clear();   // 新的文档 = 新的上下文，旧的一律作废
         if (_errorPage) return;
